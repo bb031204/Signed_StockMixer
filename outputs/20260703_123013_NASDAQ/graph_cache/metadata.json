@@ -1,0 +1,19 @@
+{
+  "mode": "dynamic_rolling_graph",
+  "variant": "signed",
+  "graph_window": 20,
+  "graph_update_interval": 5,
+  "pos_threshold": 0.3,
+  "neg_threshold": 0.3,
+  "topk_positive": 5,
+  "topk_negative": 5,
+  "min_overlap": 10,
+  "use_edge_weight": true,
+  "binary_graph": false,
+  "num_stocks": 1026,
+  "num_dates": 1245,
+  "seq_len": 16,
+  "steps": 1,
+  "stock_order_hash": "b6b3d65d8b8209445e70f4e80ff3137218ee07944c7b9b03fc8ac19ad3b19a54",
+  "graph_config_hash": "c614852c3c0fe2fc7a02427c4e949beaea08f6069576520513c0c050bb004b4f"
+}

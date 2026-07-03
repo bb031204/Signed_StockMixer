@@ -1,0 +1,108 @@
+# Signed StockMixer 默认实验配置
+# 调参建议：正式实验优先修改本文件；命令行参数只用于临时覆盖少量设置。
+
+model:
+  # 模型选择：
+  #   signed_stockmixer = 新增的 Signed Graph StockMixer
+  #   stockmixer        = 原始 StockMixer 基线，不构图
+  name: signed_stockmixer
+
+  # SignedGraphMixer 中的 dropout，只影响 signed_stockmixer。
+  dropout: 0.1
+
+  # 原 StockMixer 的股票维度混合隐藏维度；基线 stockmixer 会使用。
+  market_hidden_dim: 20
+
+data:
+  # 数据集选择：NASDAQ / SP500 / NYSE。
+  # 注意：当前 NYSE 的 pkl 文件为空，不建议直接运行。
+  market_name: NASDAQ
+
+  # 数据目录。脚本会根据 market_name 自动刷新该路径，通常不用手动改。
+  dataset_path: dataset/NASDAQ
+
+  # 历史输入窗口长度，对应输入 X: [num_stocks, lookback_length, num_features]。
+  lookback_length: 16
+
+  # 预测步长。steps=1 表示预测下一交易日目标。
+  steps: 1
+
+  # 时间划分边界，沿用原 StockMixer：
+  #   target_idx < valid_index              -> 训练集
+  #   valid_index <= target_idx < test_index -> 验证集
+  #   target_idx >= test_index              -> 测试集
+  # 不要随机拆分时间序列。
+  valid_index: 756
+  test_index: 1008
+
+graph:
+  # 图构建模式。第一版固定为动态滚动图。
+  mode: dynamic_rolling_graph
+
+  # 图消融开关：
+  #   signed        = 正边 + 负边
+  #   positive_only = 只使用正边，忽略负边
+  variant: signed
+
+  # 构图历史窗口长度。图只使用 input_end_idx 及之前的数据，不使用 target_idx。
+  graph_window: 20
+
+  # 图更新间隔。5 表示每 5 个 offset 重新构图，其余 offset 复用最近图。
+  graph_update_interval: 5
+
+  # 正边阈值：Pearson rho >= pos_threshold。
+  pos_threshold: 0.3
+
+  # 负边阈值：Pearson rho <= -neg_threshold。
+  neg_threshold: 0.3
+
+  # 每个目标股票最多保留的正邻居数量。
+  topk_positive: 5
+
+  # 每个目标股票最多保留的负邻居数量。
+  topk_negative: 5
+
+  # 两只股票共同有效历史日期数少于该值时，不计算相关、不连边。
+  min_overlap: 10
+
+  # 是否使用相关系数作为边权：
+  #   true  = 正边权重 rho，负边权重 abs(rho)
+  #   false = 保留边统一权重 1
+  use_edge_weight: true
+
+  # 二值图消融开关：
+  #   false = weighted graph
+  #   true  = binary graph，所有保留边权重为 1
+  binary_graph: false
+
+training:
+  seed: 42
+  epochs: 100
+  learning_rate: 0.001
+  # Adam weight decay。
+  weight_decay: 0.0001
+  patience: 15
+  # 是否每个 epoch 打乱训练 offset 顺序。
+  # 注意：即使打乱 offset，每个 offset 仍包含完整股票横截面，不是传统 mini-batch。
+  shuffle_train_offsets: true
+  # 设备选择：
+  #   auto = 有 CUDA 就用 GPU，否则用 CPU
+  #   cuda = 强制使用 CUDA；若当前 PyTorch 不支持 CUDA 会报错
+  #   cpu  = 强制使用 CPU
+  device: cuda
+  # 原 StockMixer ranking loss 系数 alpha。
+  alpha: 0.1
+  # smoke test 调试开关：
+  #   留空 = 使用完整训练/评估 offset
+  #   设置为小整数 = 只跑前 N 个 offset，方便快速检查流程
+  max_train_offsets:
+  max_eval_offsets:
+  # 第一版不做市场中性化，仅保留配置标记用于后续扩展说明。
+  neutralize_market: false
+loss:
+  # 必须保持 true：复用原 StockMixer 的 MSE + ranking loss。
+  use_original_stockmixer_loss: true
+  # 与 training.alpha 保持一致；脚本启动时会自动同步。
+  rank_loss_alpha: 0.1
+  # 损失函数说明，仅用于记录。
+  definition: MSE(return_ratio, gt) + alpha * pairwise ranking loss
