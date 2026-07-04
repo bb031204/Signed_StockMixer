@@ -6,6 +6,8 @@ import json
 import os
 import pickle
 import random
+import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -23,6 +25,7 @@ from model import SignedStockMixer, StockMixer, get_loss
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 class Tee:
@@ -31,7 +34,8 @@ class Tee:
 
     def write(self, data):
         for stream in self.streams:
-            stream.write(data)
+            output = data if getattr(stream, "isatty", lambda: False)() else ANSI_RE.sub("", data)
+            stream.write(output)
             stream.flush()
 
     def flush(self):
@@ -40,57 +44,109 @@ class Tee:
 
 
 class SimpleProgress:
-    def __init__(self, iterable, total=None, desc="", log_every=10):
+    def __init__(self, iterable, total=None, desc="", log_every=10, leave=False, min_interval=0.15):
         self.iterable = iterable
         self.total = total if total is not None else len(iterable)
         self.desc = desc
         self.log_every = max(1, log_every)
+        self.leave = leave
+        self.min_interval = min_interval
         self.start_time = None
         self.postfix = ""
         self.last_line_len = 0
+        self.last_render_time = 0.0
+        self.stream = sys.__stdout__
+        self.enabled = bool(getattr(self.stream, "isatty", lambda: False)())
 
     def set_postfix(self, **kwargs):
         if not kwargs:
             self.postfix = ""
             return
-        self.postfix = " | " + ", ".join(f"{key}={value}" for key, value in kwargs.items())
+        self.postfix = " " + " ".join(f"{key}={value}" for key, value in kwargs.items())
 
     @staticmethod
-    def make_bar(current, total, width=30):
+    def is_encodable(text, stream):
+        encoding = getattr(stream, "encoding", None) or sys.getdefaultencoding()
+        try:
+            text.encode(encoding)
+        except UnicodeEncodeError:
+            return False
+        return True
+
+    @classmethod
+    def make_bar(cls, current, total, width=28):
         ratio = current / max(1, total)
         filled = int(round(ratio * width))
-        return "=" * filled + "-" * (width - filled)
+        stream = sys.__stdout__
+        fill, empty = ("█", "─")
+        if not cls.is_encodable(fill + empty, stream):
+            fill, empty = ("=", "-")
+        return fill * filled + empty * (width - filled)
+
+    @staticmethod
+    def compact_desc(desc):
+        return desc.replace("Epoch", "Ep").replace("Train", "Trn").replace("Final Test", "Test")
+
+    def terminal_columns(self):
+        return max(64, shutil.get_terminal_size(fallback=(100, 20)).columns)
 
     def __iter__(self):
         self.start_time = time.time()
         for index, item in enumerate(self.iterable, start=1):
             yield item
-            if index == 1 or index == self.total or index % self.log_every == 0:
+            now = time.time()
+            should_render = (
+                index == 1
+                or index == self.total
+                or (index % self.log_every == 0 and now - self.last_render_time >= self.min_interval)
+            )
+            if should_render:
                 self.render(index)
         if self.total == 0:
             self.render(0)
         self.finish_line()
 
     def render(self, index):
+        if not self.enabled:
+            return
         elapsed = time.time() - self.start_time
         rate = elapsed / max(1, index)
         remaining = rate * max(0, self.total - index)
         pct = index / max(1, self.total) * 100.0
-        bar = self.make_bar(index, self.total)
+        columns = self.terminal_columns()
+        desc = self.compact_desc(self.desc)
+        counter_width = len(str(max(1, self.total)))
+        pct_text = f"{pct:5.1f}%"
+        counter = f"{index:>{counter_width}}/{self.total}"
+        timing = f"{format_duration(elapsed)}<{format_duration(remaining)}"
+        fixed = f"{desc:<11} {pct_text} || {counter} {timing}{self.postfix}"
+        bar_width = max(10, min(28, columns - len(fixed) - 2))
+        bar = self.make_bar(index, self.total, width=bar_width)
         line = (
-            f"{self.desc}: {pct:6.2f}% [{bar}] {index}/{self.total} "
-            f"[elapsed {format_duration(elapsed)}, ETA {format_duration(remaining)}]{self.postfix}"
+            f"{desc:<11} {pct_text} |{bar}| "
+            f"{counter} {timing}{self.postfix}"
         )
-        padding = " " * max(0, self.last_line_len - len(line))
-        stream = sys.__stdout__
-        stream.write("\r" + line + padding)
+        max_len = max(1, columns - 1)
+        if len(line) > max_len:
+            line = line[:max_len]
+        stream = self.stream
+        stream.write("\r\x1b[2K" + line)
         stream.flush()
         self.last_line_len = len(line)
+        self.last_render_time = time.time()
 
     def finish_line(self):
-        if self.last_line_len:
+        if not self.enabled:
+            return
+        if not self.last_line_len:
+            return
+        if self.leave:
             sys.__stdout__.write("\n")
             sys.__stdout__.flush()
+            return
+        sys.__stdout__.write("\r\x1b[2K")
+        sys.__stdout__.flush()
+        self.last_line_len = 0
 
 
 def format_duration(seconds):
@@ -121,10 +177,90 @@ def format_number(value, digits=8):
     return text
 
 
+def format_short(value, digits=3):
+    text = format_number(value, digits)
+    if text.startswith("0."):
+        return text[1:]
+    if text.startswith("-0."):
+        return "-" + text[2:]
+    return text
+
+
+def color_text(text, color):
+    stream = sys.__stdout__
+    if not getattr(stream, "isatty", lambda: False)():
+        return text
+    colors = {
+        "green": "32",
+        "bright_green": "92",
+    }
+    code = colors.get(color)
+    if not code:
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def display_path(path):
+    path = Path(path)
+    try:
+        return path.relative_to(PROJECT_ROOT)
+    except ValueError:
+        return path
+
+
 def progress_iter(iterable, total=None, desc="", leave=False):
     total = total if total is not None else len(iterable)
     log_every = max(1, total // 100)
-    return SimpleProgress(iterable, total=total, desc=desc, log_every=log_every)
+    return SimpleProgress(iterable, total=total, desc=desc, log_every=log_every, leave=leave)
+
+
+def print_header(title):
+    print("\n" + terminal_rule("="))
+    print(title)
+    print(terminal_rule("="))
+
+
+def terminal_rule(char="-"):
+    width = min(100, max(80, shutil.get_terminal_size(fallback=(100, 20)).columns))
+    return char * width
+
+
+def print_kv_line(title, items):
+    title_map = {
+        "运行": "RUN",
+        "环境": "ENV",
+        "种子": "SEED",
+        "数据": "DATA",
+        "划分": "SPLIT",
+        "窗口": "WINDOW",
+        "训练": "TRAIN",
+        "图配置": "GRAPH",
+        "损失": "LOSS",
+        "参数": "PARAM",
+        "产物": "OUTPUT",
+    }
+    label = title_map.get(title, str(title).upper())
+    formatted = "  ".join(f"{key}={value}" for key, value in items)
+    print(f"[{label:<6}] {formatted}")
+
+
+def compact_epoch_summary(epoch, total_epochs, train_loss, val_loss, metrics, lr, epoch_time,
+                          elapsed_total, estimated_remaining, best_epoch, early_stop_counter, patience):
+    best_marker = color_text("BEST MODEL", "bright_green") if epoch == best_epoch else "          "
+    return (
+        f"{best_marker} "
+        f"Epoch={epoch:03d}/{total_epochs} "
+        f"TrainLoss={format_short(train_loss)} "
+        f"ValLoss={format_short(val_loss)} "
+        f"IC={format_short(metrics['val_ic'])} "
+        f"RIC={format_short(metrics['val_ric'])} "
+        f"Prec@10={format_short(metrics['val_prec_10'])} "
+        f"SR={format_short(metrics['val_sharpe5'])} "
+        f"EpochTime={format_duration(epoch_time)} "
+        f"ETA={format_duration(estimated_remaining)} "
+        f"BestEpoch={best_epoch:03d} "
+        f"EarlyStop={early_stop_counter}/{patience}"
+    )
 
 
 def parse_args():
@@ -137,6 +273,8 @@ def parse_args():
     parser.add_argument("--weight-decay", type=float, default=None)
     parser.add_argument("--patience", type=int, default=None)
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--numpy-seed", type=int, default=None)
+    parser.add_argument("--torch-seed", type=int, default=None)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default=None)
     parser.add_argument("--dropout", type=float, default=None)
     parser.add_argument("--lookback-length", type=int, default=None)
@@ -193,12 +331,15 @@ def default_config():
             "binary_graph": False,
         },
         "training": {
-            "seed": 42,
+            "seed": 123456789,
+            "numpy_seed": 123456789,
+            "torch_seed": 12345678,
             "epochs": 100,
             "learning_rate": 0.001,
             "weight_decay": 0.0001,
             "patience": 15,
             "shuffle_train_offsets": True,
+            "offset_sampling": "original_stockmixer",
             "device": "auto",
             "alpha": 0.1,
             "max_train_offsets": None,
@@ -267,6 +408,8 @@ def make_config(args):
     set_if_provided(config, "graph", "binary_graph", args.binary_graph)
 
     set_if_provided(config, "training", "seed", args.seed)
+    set_if_provided(config, "training", "numpy_seed", args.numpy_seed)
+    set_if_provided(config, "training", "torch_seed", args.torch_seed)
     set_if_provided(config, "training", "epochs", args.epochs)
     set_if_provided(config, "training", "learning_rate", args.learning_rate)
     set_if_provided(config, "training", "weight_decay", args.weight_decay)
@@ -302,14 +445,18 @@ def create_run_dir(market_name):
     return run_dir
 
 
-def set_seed(seed):
+def set_seed(training_config):
+    seed = int(training_config.get("seed", 123456789))
+    numpy_seed = int(training_config.get("numpy_seed", seed))
+    torch_seed = int(training_config.get("torch_seed", seed))
     random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
+    np.random.seed(numpy_seed)
+    torch.manual_seed(torch_seed)
     if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+        torch.cuda.manual_seed_all(torch_seed)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
+    return seed, numpy_seed, torch_seed
 
 
 def select_device(name):
@@ -448,48 +595,83 @@ def safe_corr(x, y, method="pearson"):
     return float(np.sum(x * y) / denom)
 
 
+def original_stockmixer_metrics(prediction, ground_truth, mask):
+    assert ground_truth.shape == prediction.shape, "shape mis-match"
+    performance = {}
+    mask_sum = np.sum(mask)
+    performance["mse"] = float(np.linalg.norm((prediction - ground_truth) * mask) ** 2 / mask_sum) if mask_sum > 0 else np.nan
+
+    masked_prediction = prediction * mask
+    masked_ground_truth = ground_truth * mask
+    ic = []
+    sharpe_li5 = []
+    prec_10 = []
+
+    for col in range(prediction.shape[1]):
+        ic.append(safe_corr(masked_prediction[:, col], masked_ground_truth[:, col], "pearson"))
+
+        rank_pre = np.argsort(prediction[:, col])
+        pre_top5 = []
+        pre_top10 = []
+        for rank_pos in range(1, prediction.shape[0] + 1):
+            cur_rank = rank_pre[-1 * rank_pos]
+            if mask[cur_rank][col] < 0.5:
+                continue
+            if len(pre_top5) < 5:
+                pre_top5.append(cur_rank)
+            if len(pre_top10) < 10:
+                pre_top10.append(cur_rank)
+            if len(pre_top5) >= 5 and len(pre_top10) >= 10:
+                break
+
+        if len(pre_top5) == 5:
+            sharpe_li5.append(float(np.sum(ground_truth[pre_top5, col]) / 5.0))
+        if len(pre_top10) == 10:
+            prec_10.append(float(np.mean(ground_truth[pre_top10, col] >= 0)))
+
+    ic_arr = np.asarray(ic, dtype=float)
+    sharpe_arr = np.asarray(sharpe_li5, dtype=float)
+    performance["IC"] = float(np.mean(ic_arr))
+    performance["RIC"] = float(np.mean(ic_arr) / np.std(ic_arr)) if np.std(ic_arr) > 0 else np.nan
+    performance["prec_10"] = float(np.mean(prec_10)) if prec_10 else np.nan
+    performance["sharpe5"] = float((np.mean(sharpe_arr) / np.std(sharpe_arr)) * 15.87) if sharpe_arr.size and np.std(sharpe_arr) > 0 else np.nan
+    return performance
+
+
 def compute_metrics(prediction, ground_truth, mask):
     valid = mask > 0.5
     if not np.any(valid):
         return {"mae": np.nan, "mse": np.nan, "rmse": np.nan, "directional_accuracy": np.nan,
-                "IC": np.nan, "RankIC": np.nan, "IC_std": np.nan, "ICIR": np.nan,
-                "RankIC_std": np.nan, "RankICIR": np.nan}
+                "IC": np.nan, "RIC": np.nan, "prec_10": np.nan, "sharpe5": np.nan,
+                "RankIC": np.nan, "RankIC_std": np.nan, "RankICIR": np.nan}
     err = (prediction - ground_truth)[valid]
     mse = float(np.mean(err ** 2))
     mae = float(np.mean(np.abs(err)))
     da = float(np.mean(np.sign(prediction[valid]) == np.sign(ground_truth[valid])))
-    ic_values = []
     rank_ic_values = []
     for col in range(prediction.shape[1]):
         day_valid = valid[:, col]
         if np.sum(day_valid) < 2:
             continue
-        ic = safe_corr(prediction[day_valid, col], ground_truth[day_valid, col], "pearson")
         ric = safe_corr(prediction[day_valid, col], ground_truth[day_valid, col], "spearman")
-        if np.isfinite(ic):
-            ic_values.append(ic)
         if np.isfinite(ric):
             rank_ic_values.append(ric)
-    ic_arr = np.asarray(ic_values, dtype=float)
     ric_arr = np.asarray(rank_ic_values, dtype=float)
+    original = original_stockmixer_metrics(prediction, ground_truth, mask)
     metrics = {
         "mae": mae,
-        "mse": mse,
+        "mse": original["mse"],
+        "flat_valid_mse": mse,
         "rmse": float(np.sqrt(mse)),
         "directional_accuracy": da,
-        "IC": float(np.mean(ic_arr)) if ic_arr.size else np.nan,
+        "IC": original["IC"],
+        "RIC": original["RIC"],
+        "prec_10": original["prec_10"],
+        "sharpe5": original["sharpe5"],
         "RankIC": float(np.mean(ric_arr)) if ric_arr.size else np.nan,
-        "IC_std": float(np.std(ic_arr)) if ic_arr.size else np.nan,
         "RankIC_std": float(np.std(ric_arr)) if ric_arr.size else np.nan,
     }
-    metrics["ICIR"] = float(metrics["IC"] / metrics["IC_std"]) if metrics["IC_std"] and np.isfinite(metrics["IC_std"]) else np.nan
     metrics["RankICIR"] = float(metrics["RankIC"] / metrics["RankIC_std"]) if metrics["RankIC_std"] and np.isfinite(metrics["RankIC_std"]) else np.nan
-    try:
-        from evaluator import evaluate as original_evaluate
-        original = original_evaluate(prediction, ground_truth, mask)
-        metrics.update({f"original_{k}": float(v) for k, v in original.items()})
-    except Exception as exc:
-        metrics["original_evaluate_error"] = str(exc)
     return metrics
 
 
@@ -511,7 +693,6 @@ def evaluate_offsets(model, offsets, arrays, config, device, graph_provider=None
     reg_sum = 0.0
     rank_sum = 0.0
     model.eval()
-    stage_start = time.time()
     with torch.no_grad():
         for col, offset in enumerate(progress_iter(offsets, total=len(offsets), desc=progress_desc, leave=False)):
             batch = get_batch(offset, eod_data, mask_data, gt_data, price_data, seq_len, steps)
@@ -553,7 +734,6 @@ def evaluate_offsets(model, offsets, arrays, config, device, graph_provider=None
                     })
     denom = max(1, len(offsets))
     metrics = compute_metrics(prediction_mat, gt_mat, mask_mat)
-    print(f"{progress_desc} finished in {format_duration(time.time() - stage_start)}")
     return {
         "loss": loss_sum / denom,
         "mse_loss_component": reg_sum / denom,
@@ -898,15 +1078,24 @@ def main():
     sys.stderr = Tee(sys.__stderr__, log_file)
     start_time = time.time()
 
-    print(f"实验目录: {run_dir}")
-    print(f"运行时间: {datetime.now().isoformat(timespec='seconds')}")
-    set_seed(config["training"]["seed"])
+    print_header("Signed StockMixer 训练任务")
+    print_kv_line("运行", [
+        ("时间", datetime.now().isoformat(timespec="seconds")),
+        ("输出目录", display_path(run_dir)),
+    ])
+    python_seed, numpy_seed, torch_seed = set_seed(config["training"])
     device = select_device(config["training"]["device"])
-    print(f"随机种子: {config['training']['seed']}")
-    print(f"Python 版本: {sys.version.split()[0]}")
-    print(f"PyTorch 版本: {torch.__version__}")
-    print(f"CUDA 是否可用: {torch.cuda.is_available()}")
-    print(f"GPU 名称: {torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'N/A'}")
+    print_kv_line("环境", [
+        ("Python", sys.version.split()[0]),
+        ("PyTorch", torch.__version__),
+        ("CUDA", torch.cuda.is_available()),
+        ("GPU", torch.cuda.get_device_name(0) if torch.cuda.is_available() else "N/A"),
+    ])
+    print_kv_line("种子", [
+        ("python", python_seed),
+        ("numpy", numpy_seed),
+        ("torch", torch_seed),
+    ])
 
     with open(configs_dir / "config.yaml", "w", encoding="utf-8") as f:
         yaml.safe_dump(config, f, sort_keys=False, allow_unicode=True)
@@ -921,26 +1110,55 @@ def main():
     test_index = config["data"]["test_index"]
     assert 0 < valid_index < test_index < trade_dates
     assert np.all(np.diff(np.arange(trade_dates)) > 0)
-    print(f"数据集路径: {PROJECT_ROOT / 'dataset' / config['data']['market_name']}")
-    print(f"训练/验证/测试时间范围: train target [0,{valid_index - 1}], val target [{valid_index},{test_index - 1}], test target [{test_index},{trade_dates - 1}]")
+    print_kv_line("数据", [
+        ("市场", config["data"]["market_name"]),
+        ("路径", display_path(PROJECT_ROOT / "dataset" / config["data"]["market_name"])),
+        ("股票", stock_num),
+        ("特征", feature_num),
+        ("交易日", trade_dates),
+    ])
+    print_kv_line("划分", [
+        ("train target", f"0-{valid_index - 1}"),
+        ("val target", f"{valid_index}-{test_index - 1}"),
+        ("test target", f"{test_index}-{trade_dates - 1}"),
+    ])
 
-    train_offsets = np.arange(0, valid_index - seq_len - steps + 1, dtype=int)
+    train_steps_per_epoch = valid_index - seq_len - steps + 1
+    if config["training"].get("offset_sampling", "original_stockmixer") == "original_stockmixer":
+        train_offsets = np.arange(start=0, stop=valid_index, dtype=int)
+    else:
+        train_offsets = np.arange(0, train_steps_per_epoch, dtype=int)
     val_offsets = np.arange(valid_index - seq_len - steps + 1, test_index - seq_len - steps + 1, dtype=int)
     test_offsets = np.arange(test_index - seq_len - steps + 1, trade_dates - seq_len - steps + 1, dtype=int)
-    print(f"训练 offset 数: {len(train_offsets)}")
-    print(f"验证 offset 数: {len(val_offsets)}")
-    print(f"测试 offset 数: {len(test_offsets)}")
-    print(f"股票数量: {stock_num}")
-    print(f"特征数量: {feature_num}")
-    print(f"seq_len: {seq_len}")
-    print(f"steps: {steps}")
-    print(f"graph_window: {config['graph']['graph_window']}")
-    print(f"图更新间隔: {config['graph']['graph_update_interval']}")
-    print(f"正负阈值: {config['graph']['pos_threshold']} / {config['graph']['neg_threshold']}")
-    print(f"正负 top-k: {config['graph']['topk_positive']} / {config['graph']['topk_negative']}")
-    print(f"min_overlap: {config['graph']['min_overlap']}")
-    print(f"原损失函数说明: {config['loss']['definition']}")
-    print(f"rank loss alpha: {config['loss']['rank_loss_alpha']}")
+    print_kv_line("窗口", [
+        ("lookback", seq_len),
+        ("steps", steps),
+        ("训练候选offset", len(train_offsets)),
+        ("每轮训练offset", train_steps_per_epoch),
+        ("验证offset", len(val_offsets)),
+        ("测试offset", len(test_offsets)),
+    ])
+    print_kv_line("训练", [
+        ("模型", config["model"]["name"]),
+        ("epoch", config["training"]["epochs"]),
+        ("lr", format_number(config["training"]["learning_rate"])),
+        ("weight_decay", format_number(config["training"]["weight_decay"])),
+        ("alpha", format_number(config["training"]["alpha"])),
+        ("offset采样", config["training"].get("offset_sampling", "original_stockmixer")),
+    ])
+    if config["model"]["name"] != "stockmixer":
+        print_kv_line("图配置", [
+            ("variant", config["graph"]["variant"]),
+            ("window", config["graph"]["graph_window"]),
+            ("update", config["graph"]["graph_update_interval"]),
+            ("阈值", f"{config['graph']['pos_threshold']} / {config['graph']['neg_threshold']}"),
+            ("top-k", f"{config['graph']['topk_positive']} / {config['graph']['topk_negative']}"),
+            ("min_overlap", config["graph"]["min_overlap"]),
+        ])
+    print_kv_line("损失", [
+        ("definition", config["loss"]["definition"]),
+        ("rank_alpha", config["loss"]["rank_loss_alpha"]),
+    ])
 
     graph_provider = None
     if config["model"]["name"] != "stockmixer":
@@ -958,8 +1176,11 @@ def main():
     optimizer = torch.optim.Adam(model.parameters(), lr=config["training"]["learning_rate"], weight_decay=config["training"]["weight_decay"])
     scheduler = None
     total_params, trainable_params = parameter_counts(model)
-    print(f"模型参数量: {total_params}")
-    print(f"可训练参数量: {trainable_params}")
+    print_kv_line("参数", [
+        ("total", total_params),
+        ("trainable", trainable_params),
+    ])
+    print(terminal_rule("-"))
     (configs_dir / "model_summary.txt").write_text(str(model), encoding="utf-8")
 
     best_valid_loss = np.inf
@@ -975,10 +1196,11 @@ def main():
         offsets = train_offsets.copy()
         if config["training"]["shuffle_train_offsets"]:
             np.random.shuffle(offsets)
+        if config["training"].get("offset_sampling", "original_stockmixer") == "original_stockmixer":
+            offsets = offsets[:train_steps_per_epoch]
         if config["training"]["max_train_offsets"] is not None:
             offsets = offsets[:config["training"]["max_train_offsets"]]
         train_loss = train_reg = train_rank = 0.0
-        train_stage_start = time.time()
         train_bar = progress_iter(offsets, total=len(offsets), desc=f"Epoch {epoch:03d} Train", leave=False)
         for step_idx, offset in enumerate(train_bar, start=1):
             batch = get_batch(offset, eod_data, mask_data, gt_data, price_data, seq_len, steps)
@@ -1003,7 +1225,6 @@ def main():
                     loss=format_number(train_loss / step_idx),
                     rank=format_number(train_rank / step_idx),
                 )
-        print(f"Epoch {epoch:03d} Train finished in {format_duration(time.time() - train_stage_start)}")
 
         denom = max(1, len(offsets))
         train_loss /= denom
@@ -1047,30 +1268,29 @@ def main():
             "val_rmse": metric_value(val_metrics, "rmse"),
             "val_directional_accuracy": metric_value(val_metrics, "directional_accuracy"),
             "val_ic": metric_value(val_metrics, "IC"),
+            "val_ric": metric_value(val_metrics, "RIC"),
             "val_rank_ic": metric_value(val_metrics, "RankIC"),
+            "val_prec_10": metric_value(val_metrics, "prec_10"),
+            "val_sharpe5": metric_value(val_metrics, "sharpe5"),
             "learning_rate": lr,
             "epoch_time_sec": epoch_time,
         }
         history.append(history_row)
 
-        print(f"Epoch {epoch:03d}/{config['training']['epochs']}")
-        print(f"Train Loss: {format_number(train_loss)}")
-        print(f"Train MSE Component: {format_number(train_reg)}")
-        print(f"Train Rank Loss Component: {format_number(train_rank)}")
-        print(f"Val Loss: {format_number(val_result['loss'])}")
-        print(f"Val MSE Component: {format_number(val_result['mse_loss_component'])}")
-        print(f"Val Rank Loss Component: {format_number(val_result['rank_loss_component'])}")
-        print(f"Val MAE: {format_number(history_row['val_mae'])}")
-        print(f"Val RMSE: {format_number(history_row['val_rmse'])}")
-        print(f"Val Directional Accuracy: {format_number(history_row['val_directional_accuracy'])}")
-        print(f"Val IC: {format_number(history_row['val_ic'])}")
-        print(f"Val RankIC: {format_number(history_row['val_rank_ic'])}")
-        print(f"Learning Rate: {format_number(lr)}")
-        print(f"Epoch Time: {epoch_time:.2f}s")
-        print(f"Elapsed Total Time: {format_duration(elapsed_total)}")
-        print(f"Estimated Remaining Time: {format_duration(estimated_remaining)}")
-        print(f"Best Epoch: {best_epoch}")
-        print(f"Early Stop Counter: {early_stop_counter}\n")
+        print(compact_epoch_summary(
+            epoch=epoch,
+            total_epochs=config["training"]["epochs"],
+            train_loss=train_loss,
+            val_loss=val_result["loss"],
+            metrics=history_row,
+            lr=lr,
+            epoch_time=epoch_time,
+            elapsed_total=elapsed_total,
+            estimated_remaining=estimated_remaining,
+            best_epoch=best_epoch,
+            early_stop_counter=early_stop_counter,
+            patience=config["training"]["patience"],
+        ))
 
         if early_stop_counter >= config["training"]["patience"]:
             print(f"Early stopping triggered at epoch {epoch}.")
@@ -1116,23 +1336,35 @@ def main():
     total_time = time.time() - start_time
     avg_epoch_time = float(np.mean(epoch_times)) if epoch_times else np.nan
     test_metrics = test_result["metrics"]
-    print("Final Test")
-    print(f"Best Epoch: {best_epoch}")
-    print(f"Test Loss: {format_number(test_result['loss'])}")
-    print(f"Test MSE Component: {format_number(test_result['mse_loss_component'])}")
-    print(f"Test Rank Loss Component: {format_number(test_result['rank_loss_component'])}")
-    print(f"Test MAE: {format_number(metric_value(test_metrics, 'mae'))}")
-    print(f"Test MSE: {format_number(metric_value(test_metrics, 'mse'))}")
-    print(f"Test RMSE: {format_number(metric_value(test_metrics, 'rmse'))}")
-    print(f"Test Directional Accuracy: {format_number(metric_value(test_metrics, 'directional_accuracy'))}")
-    print(f"Test Pearson IC: {format_number(metric_value(test_metrics, 'IC'))}")
-    print(f"Test Spearman RankIC: {format_number(metric_value(test_metrics, 'RankIC'))}")
-    print(f"总训练时间: {total_time:.2f}s")
-    print(f"平均每轮时间: {avg_epoch_time:.2f}s")
-    print(f"最佳模型路径: {checkpoints_dir / 'best_model.pt'}")
-    print(f"预测结果路径: {tables_dir / 'predictions.csv'}")
-    print(f"图像目录: {figures_dir}")
-    print("NaN 检查: " + ("通过" if not np.isnan(test_result["prediction"]).any() else "发现 NaN"))
+    print(terminal_rule("-"))
+    print(
+        f"Final Test  best={best_epoch:03d} "
+        f"loss={format_short(test_result['loss'])} "
+        f"mse={format_short(test_result['mse_loss_component'])} "
+        f"rank={format_short(test_result['rank_loss_component'])}"
+    )
+    print(
+        f"Metrics     IC={format_short(metric_value(test_metrics, 'IC'))} "
+        f"RIC={format_short(metric_value(test_metrics, 'RIC'))} "
+        f"RankIC={format_short(metric_value(test_metrics, 'RankIC'))} "
+        f"P10={format_short(metric_value(test_metrics, 'prec_10'))} "
+        f"SR={format_short(metric_value(test_metrics, 'sharpe5'))}"
+    )
+    print(
+        f"Errors      MAE={format_short(metric_value(test_metrics, 'mae'))} "
+        f"MSE={format_short(metric_value(test_metrics, 'mse'))} "
+        f"RMSE={format_short(metric_value(test_metrics, 'rmse'))} "
+        f"DA={format_short(metric_value(test_metrics, 'directional_accuracy'))}"
+    )
+    print_kv_line("产物", [
+        ("总训练时间", format_duration(total_time)),
+        ("平均每轮", format_duration(avg_epoch_time) if np.isfinite(avg_epoch_time) else "N/A"),
+        ("NaN", "通过" if not np.isnan(test_result["prediction"]).any() else "发现 NaN"),
+    ])
+    print(f"[FILE  ] best_model={display_path(checkpoints_dir / 'best_model.pt')}")
+    print(f"[FILE  ] predictions={display_path(tables_dir / 'predictions.csv')}")
+    print(f"[FILE  ] figures={display_path(figures_dir)}")
+    print(terminal_rule("="))
     sys.stdout = sys.__stdout__
     sys.stderr = sys.__stderr__
     log_file.close()

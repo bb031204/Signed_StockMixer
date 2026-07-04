@@ -5,7 +5,7 @@ model:
   # 模型选择：
   #   signed_stockmixer = 新增的 Signed Graph StockMixer
   #   stockmixer        = 原始 StockMixer 基线，不构图
-  name: signed_stockmixer
+  name: stockmixer
 
   # SignedGraphMixer 中的 dropout，只影响 signed_stockmixer。
   dropout: 0.1
@@ -16,7 +16,7 @@ model:
 data:
   # 数据集选择：NASDAQ / SP500 / NYSE。
   # 注意：当前 NYSE 的 pkl 文件为空，不建议直接运行。
-  market_name: NASDAQ
+  market_name: SP500
 
   # 数据目录。脚本会根据 market_name 自动刷新该路径，通常不用手动改。
   dataset_path: dataset/NASDAQ
@@ -76,15 +76,26 @@ graph:
   binary_graph: false
 
 training:
-  seed: 42
+  # 对齐原始 StockMixer：
+  #   np.random.seed(123456789)
+  #   torch.random.manual_seed(12345678)
+  seed: 123456789
+  numpy_seed: 123456789
+  torch_seed: 12345678
   epochs: 100
   learning_rate: 0.001
   # Adam weight decay。
-  weight_decay: 0.0001
-  patience: 15
+  weight_decay: 0
+  patience: 25
   # 是否每个 epoch 打乱训练 offset 顺序。
   # 注意：即使打乱 offset，每个 offset 仍包含完整股票横截面，不是传统 mini-batch。
   shuffle_train_offsets: true
+  # 训练 offset 采样逻辑：
+  #   original_stockmixer = 对齐原始 train.py：
+  #     batch_offsets = np.arange(0, valid_index)，每轮 shuffle 后取前
+  #     valid_index - lookback_length - steps + 1 个 offset。
+  #   strict_no_val_target = 更严格的时间划分，只用 target_idx < valid_index 的 offset。
+  offset_sampling: original_stockmixer
   # 设备选择：
   #   auto = 有 CUDA 就用 GPU，否则用 CPU
   #   cuda = 强制使用 CUDA；若当前 PyTorch 不支持 CUDA 会报错
